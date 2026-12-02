@@ -3,8 +3,8 @@ package de.z0rdak.yawp.handler.flags;
 import de.z0rdak.yawp.api.FlagEvaluator;
 import de.z0rdak.yawp.api.MessageSender;
 import de.z0rdak.yawp.api.events.flag.FlagCheckRequest;
-import de.z0rdak.yawp.config.server.FlagConfig;
 import de.z0rdak.yawp.core.flag.FlagState;
+import de.z0rdak.yawp.core.flag.RegionFlag;
 import de.z0rdak.yawp.platform.Services;
 import net.fabricmc.fabric.api.entity.event.v1.EntitySleepEvents;
 import net.fabricmc.fabric.api.event.player.PlayerBlockBreakEvents;
@@ -12,11 +12,9 @@ import net.fabricmc.fabric.api.event.player.UseBlockCallback;
 import net.fabricmc.fabric.api.event.player.UseEntityCallback;
 import net.fabricmc.fabric.api.event.player.UseItemCallback;
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientGamePacketListener;
 import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
-import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
@@ -27,8 +25,9 @@ import net.minecraft.world.entity.HasCustomInventoryScreen;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.entity.vehicle.ContainerEntity;
-import net.minecraft.world.item.*;
-import net.minecraft.world.item.context.UseOnContext;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BaseContainerBlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntity;
@@ -38,8 +37,6 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.EntityHitResult;
 import org.jetbrains.annotations.Nullable;
-
-import java.util.Set;
 
 import static de.z0rdak.yawp.core.flag.RegionFlag.*;
 import static de.z0rdak.yawp.handler.HandlerUtil.getDimKey;
@@ -125,7 +122,7 @@ public final class PlayerFlagHandler {
 
     /**
      * This event is fired before the player triggers {@link Item#use(Level, Player, InteractionHand)}.
-     * Note that this is NOT fired if the player is targeting a block {@link UseBlockCallback} or entity {@link UseEntityCallback}.
+     * Handles a separate item-use request, including fallback from a targeted click.
      */
     private static InteractionResult onUseItem(Player player, Level world, InteractionHand hand) {
         /* Vanilla code - START
@@ -151,122 +148,43 @@ public final class PlayerFlagHandler {
 
 
     /**
-     * This event is fired whenever the player right clicks while targeting a block. <br>
-     * This event controls which of
-     * {@link net.minecraft.world.level.block.state.BlockState#useItemOn(ItemStack, Level, Player, InteractionHand, BlockHitResult)}, and  <br>
-     * {@link ItemStack#useOn(UseOnContext)}  <br>
-     * will be called. <br>
-     * Canceling the event will cause none of the above to be called. <br>
-     * <br>
-     * Let result be the first non-pass return value of the above methods, or pass, if they all pass. <br>
-     * If result equals {@link InteractionResult#PASS}, we proceed to {@link UseItemCallback}.  <br>
+     * Block and container checks run before vanilla dispatches the click. Item checks
+     * can wait when the block's item handler is known to leave the held item alone.
      */
-    private static InteractionResult onUseBlock(Player player, Level world, InteractionHand hand, BlockHitResult blockHitResult) {
+    private static InteractionResult onUseBlock(Player player, Level world, InteractionHand hand, BlockHitResult hit) {
         if (isServerSide(world)) {
-            UseOnContext useOnContext = new UseOnContext(player, hand, blockHitResult);
-            BlockPos targetPos = useOnContext.getClickedPos();
-            BlockPos placeBlockTarget = targetPos.relative(useOnContext.getClickedFace());
-            BlockEntity targetEntity = world.getBlockEntity(targetPos);
-            boolean hasEmptyHand = hasEmptyHand(player, hand);
-            ItemStack stackInHand = useOnContext.getItemInHand();
-            boolean isBlock = stackInHand.getItem() instanceof BlockItem;
-            boolean isSneakingWithEmptyHands = player.isShiftKeyDown() && hasEmptyHand;
-            boolean isBlockEntity = targetEntity instanceof BlockEntity;
-            boolean isLockableTileEntity = targetEntity instanceof BaseContainerBlockEntity;
-            boolean isEnderChest = targetEntity instanceof EnderChestBlockEntity;
-            boolean isContainer = targetEntity instanceof LecternBlockEntity || isLockableTileEntity;
+            BlockPos targetPos = hit.getBlockPos();
+            boolean skipBlockUse = player.isSpectator()
+                    ? player.isShiftKeyDown() && !hasEmptyHand(player, hand)
+                    : player.isSecondaryUseActive() && !hasEmptyHands(player);
 
-            //FLAG_LOGGER.info("[onUseBlock] Player={} ({}), Target=[{}], PLaceOn=[{}], BlockEntity={}, Hand={}, Item={} (isBlock={})", player.getName().getString(), player.getUuidAsString(), targetPos.toShortString(), placeBlockTarget.toShortString(), isBlockEntity, useOnConComponent.getHand(), player.getStackInHand(useOnConComponent.getHand()), isBlock);
-
-            // allow player to place blocks when shift clicking usable bock
-            if ((isSneakingWithEmptyHands || !player.isShiftKeyDown())) {
+            if (!skipBlockUse) {
+                BlockEntity targetEntity = world.getBlockEntity(targetPos);
                 FlagCheckRequest checkEvent = new FlagCheckRequest(targetPos, USE_BLOCKS, getDimKey(player), player);
                 if (Services.FLAG_EVENT_DISPATCHER.post(checkEvent))
                     return InteractionResult.PASS;
-                FlagState flagState = FlagEvaluator.processCheck(checkEvent, MessageSender::sendFlagMsg);
-                if (flagState == FlagState.DENIED)
+                if (FlagEvaluator.processCheck(checkEvent, MessageSender::sendFlagMsg) == FlagState.DENIED)
                     return InteractionResult.FAIL;
 
-
-                if (isEnderChest) {
-                    // check allows player to place blocks when shift clicking container
-                    if (player.isShiftKeyDown() && hasEmptyHand || !player.isShiftKeyDown()) {
-                        checkEvent = new FlagCheckRequest(targetPos, ENDER_CHEST_ACCESS, getDimKey(player), player);
-                        if (Services.FLAG_EVENT_DISPATCHER.post(checkEvent))
-                            return InteractionResult.PASS;
-                        flagState = FlagEvaluator.processCheck(checkEvent, MessageSender::sendFlagMsg);
-                        if (flagState == FlagState.DENIED)
-                            return InteractionResult.FAIL;
-                    }
+                RegionFlag accessFlag = null;
+                if (targetEntity instanceof EnderChestBlockEntity) {
+                    accessFlag = ENDER_CHEST_ACCESS;
+                } else if (targetEntity instanceof LecternBlockEntity || targetEntity instanceof BaseContainerBlockEntity) {
+                    accessFlag = CONTAINER_ACCESS;
                 }
-                if (isContainer) {
-                    // check allows player to place blocks when shift clicking container
-                    if (player.isShiftKeyDown() && hasEmptyHand || !player.isShiftKeyDown()) {
-                        checkEvent = new FlagCheckRequest(targetPos, CONTAINER_ACCESS, getDimKey(player), player);
-                        if (Services.FLAG_EVENT_DISPATCHER.post(checkEvent))
-                            return InteractionResult.PASS;
-                        flagState = FlagEvaluator.processCheck(checkEvent, MessageSender::sendFlagMsg);
-                        if (flagState == FlagState.DENIED)
-                            return InteractionResult.FAIL;
-                    }
+                if (accessFlag != null) {
+                    checkEvent = new FlagCheckRequest(targetPos, accessFlag, getDimKey(player), player);
+                    if (Services.FLAG_EVENT_DISPATCHER.post(checkEvent))
+                        return InteractionResult.PASS;
+                    if (FlagEvaluator.processCheck(checkEvent, MessageSender::sendFlagMsg) == FlagState.DENIED)
+                        return InteractionResult.FAIL;
                 }
             }
 
-            if (!hasEmptyHand) {
-                boolean targetsContainerWhileNotSneaking = (isContainer || isEnderChest) && !player.isShiftKeyDown();
-                if (targetsContainerWhileNotSneaking) { // should be allowed to access container in this case
-                    // FLAG_LOGGER.info("### targetsContainerWhileNotSneaking ###");
-                }
-
-                Identifier itemRl = BuiltInRegistries.ITEM.getKey(stackInHand.getItem());
-                Set<String> entities = FlagConfig.getCoveredBlockEntities();
-                Set<String> entityTags = FlagConfig.getCoveredBlockEntityTags();
-                boolean isCoveredByTag = entityTags.stream().anyMatch(tag -> {
-                    Identifier tagRl = Identifier.parse(tag);
-                    return stackInHand.tags().anyMatch(itemTagKey -> itemTagKey.location().equals(tagRl));
-                });
-                boolean isBlockCovered = entities.stream().anyMatch(entity -> {
-                    Identifier entityRl = Identifier.parse(entity);
-                    return itemRl.equals(entityRl);
-                });
-                if (isBlockCovered || isCoveredByTag) {
-                    FlagCheckRequest checkEvent = new FlagCheckRequest(placeBlockTarget, PLACE_BLOCKS, getDimKey(player), player);
-                    if (Services.FLAG_EVENT_DISPATCHER.post(checkEvent)) {
-                        return InteractionResult.PASS;
-                    }
-                    FlagState flagState = FlagEvaluator.processCheck(checkEvent, MessageSender::sendFlagMsg);
-                    if (flagState == FlagState.DENIED) {
-                        ServerPlayer serverPlayer = (ServerPlayer) player;
-                        // The server's stack should still be authoritative.
-                        // Force the current menu, including its hotbar slots, to resync.
-                        DelayedServerTasks.schedule(1, serverPlayer.containerMenu::sendAllDataToRemote);
-                        return InteractionResult.CONSUME;
-                    }
-                }
-
-
-                boolean isBerry = ItemStack.isSameItem(stackInHand, Items.GLOW_BERRIES.getDefaultInstance()) || ItemStack.isSameItem(stackInHand, Items.GLOW_BERRIES.getDefaultInstance());
-                ItemUseAnimation useAction = stackInHand.getUseAnimation();
-                if (isBlock || (isBerry && useAction == ItemUseAnimation.EAT)) {
-                    FlagCheckRequest checkEvent = new FlagCheckRequest(placeBlockTarget, PLACE_BLOCKS, getDimKey(player), player);
-                    if (Services.FLAG_EVENT_DISPATCHER.post(checkEvent))
-                        return InteractionResult.PASS;
-                    FlagState flagState = FlagEvaluator.processCheck(checkEvent, MessageSender::sendFlagMsg);
-                    if (flagState == FlagState.DENIED) {
-                        ServerPlayer serverPlayer = (ServerPlayer) player;
-                        // The server's stack should still be authoritative.
-                        // Force the current menu, including its hotbar slots, to resync.
-                        DelayedServerTasks.schedule(1, serverPlayer.containerMenu::sendAllDataToRemote);
-                        return InteractionResult.CONSUME;
-                    }
-                }
-
-                FlagCheckRequest checkEvent = new FlagCheckRequest(targetPos, USE_ITEMS, getDimKey(player), player);
-                if (Services.FLAG_EVENT_DISPATCHER.post(checkEvent))
-                    return InteractionResult.PASS;
-                FlagState flagState = FlagEvaluator.processCheck(checkEvent, MessageSender::sendFlagMsg);
-                if (flagState == FlagState.DENIED)
-                    return InteractionResult.FAIL;
+            if (!hasEmptyHand(player, hand) && !BlockInteractionGuard.deferIfSafe(player, world, hand, hit)) {
+                InteractionResult result = BlockInteractionGuard.checkItem(player, player.getItemInHand(hand), hit);
+                if (result != null)
+                    return result;
             }
         }
         player.getInventory().setChanged();
@@ -376,8 +294,7 @@ public final class PlayerFlagHandler {
     }
 
     private static boolean hasEmptyHands(Player player) {
-        return player.getItemInHand(InteractionHand.MAIN_HAND).getItem().equals(Items.AIR)
-                && player.getItemInHand(InteractionHand.OFF_HAND).getItem().equals(Items.AIR);
+        return player.getMainHandItem().isEmpty() && player.getOffhandItem().isEmpty();
     }
 
     private static boolean hasEmptyHand(Player player, InteractionHand hand) {

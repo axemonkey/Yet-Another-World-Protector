@@ -48,6 +48,7 @@
     "flag.player.FarmLandBlockMixin",
     "flag.player.HoeItemMixin",
     "flag.player.ItemEntityMixin",
+    "flag.player.ServerPlayerGameModeMixin",
     "flag.player.ServerPlayerMixin",
     "flag.player.ShovelItemMixin",
     "flag.player.TameableEntityMixin",

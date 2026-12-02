@@ -35,3 +35,9 @@ loom {
         }
     }
 }
+
+fabricApi.configureTests {
+    createSourceSet = true
+    modId = 'yawp-interaction-tests'
+    enableClientGameTests = false
+}
