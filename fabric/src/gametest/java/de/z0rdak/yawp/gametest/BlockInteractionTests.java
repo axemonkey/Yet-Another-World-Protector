@@ -9,6 +9,7 @@ import de.z0rdak.yawp.core.flag.FlagState;
 import de.z0rdak.yawp.core.flag.RegionFlag;
 import de.z0rdak.yawp.core.region.CuboidRegion;
 import de.z0rdak.yawp.platform.event.FabricFlagEvents;
+import net.fabricmc.fabric.api.event.player.UseBlockCallback;
 import net.fabricmc.fabric.api.gametest.v1.GameTest;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -16,10 +17,12 @@ import net.minecraft.gametest.framework.GameTestHelper;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
+import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.GameType;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.ButtonBlock;
 import net.minecraft.world.level.block.RespawnAnchorBlock;
@@ -31,6 +34,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 
+import static de.z0rdak.yawp.core.flag.RegionFlag.CONTAINER_ACCESS;
+import static de.z0rdak.yawp.core.flag.RegionFlag.ENDER_CHEST_ACCESS;
 import static de.z0rdak.yawp.core.flag.RegionFlag.PLACE_BLOCKS;
 import static de.z0rdak.yawp.core.flag.RegionFlag.USE_BLOCKS;
 import static de.z0rdak.yawp.core.flag.RegionFlag.USE_ITEMS;
@@ -42,6 +47,16 @@ public final class BlockInteractionTests {
     private static final ScopedValue<Checks> ACTIVE_CHECKS = ScopedValue.newInstance();
 
     public BlockInteractionTests() {
+        // The GameTest entrypoint is constructed after YAWP's main entrypoint.
+        UseBlockCallback.EVENT.register((player, level, hand, hit) -> {
+            if (ACTIVE_CHECKS.isBound()) {
+                Checks checks = ACTIVE_CHECKS.get();
+                if (checks.player() == player && checks.afterYawp() != null) {
+                    checks.afterYawp().run();
+                }
+            }
+            return InteractionResult.PASS;
+        });
         FabricFlagEvents.CHECK_FLAG.register(request -> {
             Checks checks = ACTIVE_CHECKS.isBound() ? ACTIVE_CHECKS.get() : null;
             return checks == null || request.getPlayer() != checks.player()
@@ -77,6 +92,90 @@ public final class BlockInteractionTests {
             helper.assertValueEqual(checks.flags(), List.of(USE_BLOCKS), "Only the block flag should be checked");
             helper.assertValueEqual(player.getMainHandItem().getCount(), 1, "Button must not use the held block");
         }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void deniedButtonUse(GameTestHelper helper) {
+        ServerPlayer player = helper.makeMockServerPlayerInLevel();
+        helper.setBlock(SUPPORT, Blocks.STONE);
+        helper.setBlock(TARGET, Blocks.STONE_BUTTON.defaultBlockState()
+                .setValue(ButtonBlock.FACE, AttachFace.FLOOR));
+        for (Item held : List.of(Items.AIR, Items.DIRT)) {
+            Checks checks = new Checks(player, Set.of(USE_BLOCKS));
+            InteractionResult result = click(helper, checks, TARGET, InteractionHand.MAIN_HAND, held);
+            helper.assertValueEqual(result, InteractionResult.FAIL, "Block denial must stop the button");
+            helper.assertBlockProperty(TARGET, ButtonBlock.POWERED, false);
+            helper.assertValueEqual(checks.flags(), List.of(USE_BLOCKS), "Block denial must stop subsequent checks");
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void deniedContainerAccess(GameTestHelper helper) {
+        assertContainerAccess(helper, Blocks.CHEST, CONTAINER_ACCESS);
+        helper.succeed();
+    }
+
+    @GameTest
+    public void deniedEnderChestAccess(GameTestHelper helper) {
+        assertContainerAccess(helper, Blocks.ENDER_CHEST, ENDER_CHEST_ACCESS);
+        helper.succeed();
+    }
+
+    private static void assertContainerAccess(GameTestHelper helper, Block block, RegionFlag accessFlag) {
+        ServerPlayer player = helper.makeMockServerPlayerInLevel();
+        helper.setBlock(TARGET, block);
+
+        Checks denied = new Checks(player, Set.of(accessFlag));
+        InteractionResult result = click(helper, denied, TARGET, InteractionHand.MAIN_HAND, Items.DIRT);
+        helper.assertValueEqual(result, InteractionResult.FAIL, "Access denial must stop the interaction");
+        helper.assertTrue(player.containerMenu == player.inventoryMenu, "The container menu must stay closed");
+        helper.assertValueEqual(denied.flags(), List.of(USE_BLOCKS, accessFlag), "Only block and access flags should be checked");
+
+        Checks allowed = new Checks(player, Set.of(PLACE_BLOCKS, USE_ITEMS));
+        result = click(helper, allowed, TARGET, InteractionHand.MAIN_HAND, Items.DIRT);
+        helper.assertTrue(result.consumesAction(), "Permitted opening should consume the click");
+        helper.assertTrue(player.containerMenu != player.inventoryMenu, "The container menu should open");
+        helper.assertValueEqual(allowed.flags(), List.of(USE_BLOCKS, accessFlag), "Opening should skip deferred item checks");
+    }
+
+    @GameTest
+    public void deniedTntPriming(GameTestHelper helper) {
+        ServerPlayer player = helper.makeMockServerPlayerInLevel();
+        helper.setBlock(TARGET, Blocks.TNT);
+        for (Item igniter : List.of(Items.FLINT_AND_STEEL, Items.FIRE_CHARGE)) {
+            Checks checks = new Checks(player, Set.of(USE_ITEMS));
+            InteractionResult result = click(helper, checks, TARGET, InteractionHand.MAIN_HAND, igniter);
+            helper.assertValueEqual(result, InteractionResult.FAIL, "Item denial must stop direct TNT priming");
+            helper.assertValueEqual(checks.flags(), List.of(USE_BLOCKS, USE_ITEMS), "Item denial must precede the priming handler");
+            helper.assertBlockPresent(Blocks.TNT, TARGET);
+            helper.assertEntityNotPresent(EntityTypes.TNT);
+            helper.assertValueEqual(player.getMainHandItem().getCount(), 1, "The igniter must stay in hand");
+            helper.assertValueEqual(player.getMainHandItem().getDamageValue(), 0, "The igniter must remain undamaged");
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void replacementBlockRechecksDeferredItem(GameTestHelper helper) {
+        ServerPlayer player = helper.makeMockServerPlayerInLevel();
+        helper.setBlock(TARGET, Blocks.STONE);
+        List<FlagCheckRequest> requests = new ArrayList<>();
+        Checks checks = new Checks(player, Set.of(USE_ITEMS), Set.of(), requests, () -> {
+            helper.assertValueEqual(requests.stream().map(FlagCheckRequest::getRegionFlag).toList(),
+                    List.of(USE_BLOCKS), "YAWP should have deferred the item check before replacement");
+            helper.setBlock(TARGET, Blocks.RESPAWN_ANCHOR);
+        });
+
+        InteractionResult result = click(helper, checks, TARGET, InteractionHand.MAIN_HAND, Items.GLOWSTONE);
+
+        helper.assertValueEqual(result, InteractionResult.FAIL, "Replacement handler must be guarded before it charges");
+        helper.assertValueEqual(checks.flags(), List.of(USE_BLOCKS, PLACE_BLOCKS, USE_ITEMS),
+                "Replacement should run the deferred checks once");
+        helper.assertBlockPresent(Blocks.RESPAWN_ANCHOR, TARGET);
+        helper.assertBlockProperty(TARGET, RespawnAnchorBlock.CHARGE, 0);
+        helper.assertValueEqual(player.getMainHandItem().getCount(), 1, "Denied charge must preserve glowstone");
         helper.succeed();
     }
 
@@ -134,7 +233,7 @@ public final class BlockInteractionTests {
     public void cancelledPlacementRequestWaivesItemCheck(GameTestHelper helper) {
         ServerPlayer player = helper.makeMockServerPlayerInLevel();
         helper.setBlock(SUPPORT, Blocks.STONE);
-        Checks checks = new Checks(player, Set.of(USE_ITEMS), Set.of(PLACE_BLOCKS), new ArrayList<>());
+        Checks checks = new Checks(player, Set.of(USE_ITEMS), Set.of(PLACE_BLOCKS), new ArrayList<>(), null);
 
         InteractionResult result = click(helper, checks, SUPPORT, InteractionHand.MAIN_HAND, Items.DIRT);
 
@@ -211,9 +310,9 @@ public final class BlockInteractionTests {
     }
 
     private record Checks(ServerPlayer player, Set<RegionFlag> denied, Set<RegionFlag> waived,
-                          List<FlagCheckRequest> requests) {
+                          List<FlagCheckRequest> requests, Runnable afterYawp) {
         private Checks(ServerPlayer player, Set<RegionFlag> denied) {
-            this(player, denied, Set.of(), new ArrayList<>());
+            this(player, denied, Set.of(), new ArrayList<>(), null);
         }
 
         private List<RegionFlag> flags() {

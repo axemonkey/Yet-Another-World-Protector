@@ -27,7 +27,6 @@ import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.entity.vehicle.ContainerEntity;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.item.Items;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BaseContainerBlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntity;
@@ -294,10 +293,10 @@ public final class PlayerFlagHandler {
     }
 
     private static boolean hasEmptyHands(Player player) {
-        return player.getMainHandItem().isEmpty() && player.getOffhandItem().isEmpty();
+        return hasEmptyHand(player, InteractionHand.MAIN_HAND) && hasEmptyHand(player, InteractionHand.OFF_HAND);
     }
 
     private static boolean hasEmptyHand(Player player, InteractionHand hand) {
-        return player.getItemInHand(hand).getItem().equals(Items.AIR);
+        return player.getItemInHand(hand).isEmpty();
     }
 }
